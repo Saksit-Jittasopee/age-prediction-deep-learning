@@ -22,7 +22,16 @@ def load_model():
 
 @st.cache_resource
 def load_face_cascade():
-    cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+    if not hasattr(cv2, "CascadeClassifier"):
+        raise RuntimeError(
+            f"OpenCV {getattr(cv2, '__version__', 'unknown')} does not include "
+            "CascadeClassifier. Please use opencv-python-headless<5.0.0."
+        )
+    local_xml = Path(__file__).resolve().parent / "haarcascade_frontalface_default.xml"
+    if local_xml.exists():
+        cascade_path = str(local_xml)
+    else:
+        cascade_path = cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
     cascade = cv2.CascadeClassifier(cascade_path)
     if cascade.empty():
         raise RuntimeError(f"Failed to load Haar cascade from {cascade_path}")
