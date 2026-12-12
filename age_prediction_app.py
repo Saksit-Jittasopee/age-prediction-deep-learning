@@ -2,52 +2,22 @@ from pathlib import Path
 import cv2
 import numpy as np
 import streamlit as st
-import torch
-import torch.nn as nn
 from PIL import Image
-from torchvision import transforms
+
+from model import (
+    crop_face,
+    get_eval_transform,
+    load_trained_model,
+    predict_age_pil,
+)
 
 st.set_page_config(page_title="Age Prediction", layout="wide")
 
 
-class AgePredictorCNN(nn.Module):
-    def __init__(self):
-        super(AgePredictorCNN, self).__init__()
-        self.conv_layers = nn.Sequential(
-            nn.Conv2d(3, 32, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2, 2),
-            nn.Conv2d(32, 64, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2, 2),
-            nn.Conv2d(64, 128, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.MaxPool2d(2, 2),
-        )
-        self.fc_layers = nn.Sequential(
-            nn.Flatten(),
-            nn.Linear(128 * 16 * 16, 128),
-            nn.ReLU(),
-            nn.Dropout(0.5),
-            nn.Linear(128, 1),
-        )
-
-    def forward(self, x):
-        x = self.conv_layers(x)
-        x = self.fc_layers(x)
-        return x
-
-
 @st.cache_resource
 def load_model():
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model_path = Path(__file__).resolve().parent / "age_prediction_model.pth"
-    if not model_path.exists():
-        raise FileNotFoundError(f"Model file not found: {model_path}")
-    model = AgePredictorCNN().to(device)
-    model.load_state_dict(torch.load(model_path, map_location=device, weights_only=True))
-    model.eval()
-    return model, device
+    return load_trained_model(model_path)
 
 
 @st.cache_resource
@@ -59,10 +29,7 @@ def load_face_cascade():
     return cascade
 
 
-transform = transforms.Compose([
-    transforms.Resize((128, 128)),
-    transforms.ToTensor(),
-])
+transform = get_eval_transform()
 
 st.title("Age Prediction using Deep Learning")
 
@@ -105,34 +72,23 @@ if img_file_buffer is not None:
     predictions = []
 
     for idx, (x, y, w, h) in enumerate(faces, start=1):
-        pad_x = int(w * 0.20)
-        pad_top = int(h * 0.30)
-        pad_bottom = int(h * 0.15)
-
-        x_pad = max(0, x - pad_x)
-        y_pad = max(0, y - pad_top)
-        x2_pad = min(cv2_img.shape[1], x + w + pad_x)
-        y2_pad = min(cv2_img.shape[0], y + h + pad_bottom)
-
-        cv2.rectangle(cv2_img, (x_pad, y_pad), (x2_pad, y2_pad), (255, 0, 0), 2)
-        face_img = cv2_img[y_pad:y2_pad, x_pad:x2_pad]
+        face_img, (x1, y1, x2, y2) = crop_face(cv2_img, x, y, w, h)
+        cv2.rectangle(cv2_img, (x1, y1), (x2, y2), (255, 0, 0), 2)
 
         if face_img.size > 0:
             try:
                 face_rgb = cv2.cvtColor(face_img, cv2.COLOR_BGR2RGB)
                 pil_image = Image.fromarray(face_rgb)
-                input_tensor = transform(pil_image).unsqueeze(0).to(device)
+                age = predict_age_pil(
+                    model, pil_image, device, transform=transform, use_tta=True
+                )
+                predictions.append(age)
 
-                with torch.no_grad():
-                    output = model(input_tensor)
-                    age = float(np.clip(output.item(), 1.0, 116.0))
-                    predictions.append(age)
-
-                label_y = max(25, y_pad - 10)
+                label_y = max(25, y1 - 10)
                 cv2.putText(
                     cv2_img,
                     f"Age: {age:.1f}",
-                    (x_pad, label_y),
+                    (x1, label_y),
                     cv2.FONT_HERSHEY_SIMPLEX,
                     0.8,
                     (0, 255, 0),
