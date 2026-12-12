@@ -19,10 +19,11 @@ from model import (
 DATA_DIR = Path("./dataset/UTKFace")
 MODEL_SAVE_PATH = Path("./age_prediction_model.pth")
 BATCH_SIZE = 64
-WARMUP_EPOCHS = 2
-FINETUNE_EPOCHS = 8
+WARMUP_EPOCHS = 1
+FINETUNE_EPOCHS = 7
 VAL_RATIO = 0.15
 SEED = 42
+NUM_WORKERS = 4
 
 
 class UTKFaceDataset(Dataset):
@@ -94,7 +95,7 @@ def train_one_epoch(
     total_abs_err = 0.0
     total_samples = 0
 
-    for images, ages in loader:
+    for step, (images, ages) in enumerate(loader, start=1):
         images, ages = images.to(device), ages.to(device)
 
         optimizer.zero_grad()
@@ -108,6 +109,12 @@ def train_one_epoch(
         total_loss += loss.item() * batch_size
         total_abs_err += torch.abs(outputs.detach() - ages).sum().item()
         total_samples += batch_size
+
+        if step % 100 == 0 or step == len(loader):
+            print(
+                f"  step {step:3d}/{len(loader)} | running MAE: {total_abs_err / total_samples:.2f}",
+                flush=True,
+            )
 
     return total_loss / total_samples, total_abs_err / total_samples
 
@@ -131,9 +138,20 @@ def main():
     train_dataset = UTKFaceDataset(DATA_DIR, train_files, transform=get_train_transform(IMG_SIZE))
     val_dataset = UTKFaceDataset(DATA_DIR, val_files, transform=get_eval_transform(IMG_SIZE))
 
-    num_workers = 0 if os.name == "nt" else 4
-    train_loader = DataLoader(train_dataset, batch_size=BATCH_SIZE, shuffle=True, num_workers=num_workers)
-    val_loader = DataLoader(val_dataset, batch_size=BATCH_SIZE, shuffle=False, num_workers=num_workers)
+    train_loader = DataLoader(
+        train_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=True,
+        num_workers=NUM_WORKERS,
+        persistent_workers=True,
+    )
+    val_loader = DataLoader(
+        val_dataset,
+        batch_size=BATCH_SIZE,
+        shuffle=False,
+        num_workers=NUM_WORKERS,
+        persistent_workers=True,
+    )
 
     model = AgePredictorModel(pretrained=True).to(device)
     criterion = nn.SmoothL1Loss(beta=2.0)
@@ -165,14 +183,17 @@ def main():
             flush=True,
         )
 
-    # Stage 2: Full fine-tuning with differential learning rates
-    print(f"\n--- Stage 2: Full fine-tuning ({FINETUNE_EPOCHS} epochs) ---", flush=True)
-    for param in model.backbone.features.parameters():
-        param.requires_grad = True
+    # Stage 2: Fine-tune high-level backbone blocks (features[4:]) + classifier
+    print(f"\n--- Stage 2: Fine-tuning features[4:] + head ({FINETUNE_EPOCHS} epochs) ---", flush=True)
+    for i, layer in enumerate(model.backbone.features):
+        if i >= 4:
+            for param in layer.parameters():
+                param.requires_grad = True
 
+    trainable_backbone = [p for p in model.backbone.features.parameters() if p.requires_grad]
     optimizer = optim.AdamW(
         [
-            {"params": model.backbone.features.parameters(), "lr": 5e-4},
+            {"params": trainable_backbone, "lr": 8e-4},
             {"params": model.backbone.classifier.parameters(), "lr": 1.5e-3},
         ],
         weight_decay=1e-4,
